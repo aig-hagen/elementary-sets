@@ -1,0 +1,7 @@
+# internal notes (not published)
+notes/
+# benchmark instances
+instances/
+# build output
+target/
+__pycache__/

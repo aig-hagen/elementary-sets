@@ -1,0 +1,11 @@
+[package]
+name = "elementary-sets"
+version = "0.4.0"
+authors = ["Lars Bengel", "Matthias Thimm"]
+license = "GPL-3.0-only"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.104"
+rustsat = "0.7.5"
+rustsat-cadical = "0.7.5"
