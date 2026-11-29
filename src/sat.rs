@@ -13,8 +13,6 @@
 //!   arguments", IJAR 185 (2025), Alg. 3, over admissible sets: each SAT call
 //!   requires an admissible set containing an unvisited argument; the final
 //!   UNSAT rejects the rest. Each SEE extension seeds its members.
-//! - see_phase: within SEE, prefer `true` as decision phase for unvisited
-//!   arguments.
 //! - free_hits (per-target el(F)): for each found `E ∈ el(a)` and each
 //!   not-yet-processed member `b`, check `E ∈ el(b)`; if so, `E` is blocked in
 //!   `b`'s solver before its first SAT call.
@@ -23,7 +21,6 @@
 //!   that are provably necessary (unique-defender propagation from `a`).
 //! - attacked_vars: helper variables for "d is attacked" in the defence
 //!   clauses (see `add_admissible`).
-//! - cadical_default: keep CaDiCaL's defaults (otherwise `lucky=0`).
 //!
 //! A seed `S ∋ a` gives the first elementary set `shrink(S ∩ anc(a))` without a
 //! SAT call (`S ∩ anc(a)` is admissible since `anc(a)` is unattacked).
@@ -32,11 +29,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use anyhow::Result;
-use rustsat::solvers::{PhaseLit, Solve, SolveIncremental, SolverResult};
-use rustsat::types::{Clause, Lit, TernaryVal};
-use rustsat_cadical::CaDiCaL;
-
 use crate::af::{mask_to_vec, Af, Scratch};
+use crate::ipasir::{Clause, Lit, Solver};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -45,20 +39,14 @@ pub struct Options {
     pub local_shrink: bool,
     /// necessity propagation inside the local shrink
     pub necessity: bool,
-    /// SEE: prefer `true` as decision phase for unvisited arguments
-    pub see_phase: bool,
     /// el(F), per-target phase: check found sets for later members and
     /// pre-block them
     pub free_hits: bool,
     /// el(F): single loop (one solver, target chosen by the solver) instead
     /// of SEE + one solver per target
     pub single: bool,
-    /// keep CaDiCaL's default options (otherwise: lucky=0)
-    pub cadical_default: bool,
     /// DC-EL: compute the grounded extension on anc(q) only
     pub dc_local_grounded: bool,
-    /// DC-EL: keep CaDiCaL's lucky phases
-    pub dc_lucky: bool,
     /// helper variables "d is attacked" in the defence clauses (see `add_admissible`)
     pub attacked_vars: bool,
 }
@@ -70,12 +58,9 @@ impl Default for Options {
             see: true,
             local_shrink: true,
             necessity: true,
-            see_phase: true,
             free_hits: true,
             single: true,
-            cadical_default: false,
             dc_local_grounded: true,
-            dc_lucky: true,
             attacked_vars: true,
         }
     }
@@ -155,15 +140,6 @@ fn shrink(af: &Af, pre: &Pre, s: &[u32], a: usize, sc: &mut Scratch) -> Vec<u32>
     }
 }
 
-/// A fresh CaDiCaL instance; unless `cadical_default`, with `lucky=0`.
-fn new_solver(opts: &Options) -> Result<CaDiCaL<'static, 'static>> {
-    let mut solver = CaDiCaL::default();
-    if !opts.cadical_default {
-        solver.set_option("lucky", 0)?;
-    }
-    Ok(solver)
-}
-
 /// Add the admissibility encoding over `scope` (an unattacked set: every
 /// attacker of a member of scope is in scope). `x(i)` is the variable of `i`;
 /// helper variables are taken from `next_var` upwards.
@@ -175,7 +151,7 @@ fn new_solver(opts: &Options) -> Result<CaDiCaL<'static, 'static>> {
 /// saves literals: `k` defence clauses against `d` with `l` defenders cost
 /// `k(1 + l)` literals directly and `(1 + l) + 2k` with the helper.
 fn add_admissible(
-    solver: &mut CaDiCaL,
+    solver: &mut Solver,
     af: &Af,
     pre: &Pre,
     args: &[usize],
@@ -204,9 +180,9 @@ fn add_admissible(
             if k * (1 + l) > (1 + l) + 2 * k {
                 let y = Lit::positive(*next_var);
                 *next_var += 1;
-                let mut cl: Clause = [!y].into_iter().collect();
+                let mut cl: Clause = vec![!y];
                 for e in defenders(d as usize) {
-                    cl.add(x(e));
+                    cl.push(x(e));
                 }
                 solver.add_clause(cl)?;
                 att.insert(d, y);
@@ -216,7 +192,7 @@ fn add_admissible(
     for &i in args {
         if pre.g_out[i] {
             // attacked by the grounded extension: never in an admissible set
-            solver.add_clause([!x(i)].into_iter().collect())?;
+            solver.add_clause(vec![!x(i)])?;
             continue;
         }
         for &j in &af.out[i] {
@@ -225,16 +201,16 @@ fn add_admissible(
                 continue;
             }
             // conflict-freeness (self-attack gives the unit ¬x_i)
-            solver.add_clause([!x(i), !x(j)].into_iter().collect())?;
+            solver.add_clause(vec![!x(i), !x(j)])?;
         }
         // defence: for every attacker d of i, some member attacks d
         for &d in &af.inc[i] {
-            let mut cl: Clause = [!x(i)].into_iter().collect();
+            let mut cl: Clause = vec![!x(i)];
             match att.get(&d) {
-                Some(&y) => cl.add(y),
+                Some(&y) => cl.push(y),
                 None => {
                     for e in defenders(d as usize) {
-                        cl.add(x(e));
+                        cl.push(x(e));
                     }
                 }
             }
@@ -300,10 +276,10 @@ pub fn enumerate_arg(
     }
     let x = |i: usize| Lit::positive(var_of[i]);
 
-    let mut solver = new_solver(&pre.opts)?;
+    let mut solver = Solver::new();
     let mut next_var = args.len() as u32;
     add_admissible(&mut solver, af, pre, &args, |j| anc[j], x, &mut next_var)?;
-    solver.add_clause([x(a)].into_iter().collect())?;
+    solver.add_clause(vec![x(a)])?;
     // known sets of el(a) (free hits): block them and their supersets
     for e in preblock {
         debug_assert!(e.iter().all(|&i| anc[i as usize]));
@@ -316,22 +292,21 @@ pub fn enumerate_arg(
     loop {
         stats.sat_calls += 1;
         let ts = std::time::Instant::now();
-        let res = solver.solve()?;
+        let sat = solver.solve(&[])?;
         stats.sat_time += ts.elapsed().as_secs_f64();
-        if res == SolverResult::Unsat {
+        if !sat {
             stats.unsat_time += ts.elapsed().as_secs_f64();
         }
         if verbose {
-            eprintln!("[{:.3}s] sat call {} -> {:?}", t0.elapsed().as_secs_f64(), stats.sat_calls, res);
+            let res = if sat { "SAT" } else { "UNSAT" };
+            eprintln!("[{:.3}s] sat call {} -> {res}", t0.elapsed().as_secs_f64(), stats.sat_calls);
         }
-        match res {
-            SolverResult::Sat => {}
-            SolverResult::Unsat => break,
-            SolverResult::Interrupted => anyhow::bail!("solver interrupted"),
+        if !sat {
+            break;
         }
         let mut s = Vec::new();
         for &i in &args {
-            if solver.lit_val(x(i))? == TernaryVal::True {
+            if solver.val(x(i)) {
                 s.push(i as u32);
             }
         }
@@ -369,7 +344,7 @@ pub fn witness(af: &Af, pre: &Pre, a: usize) -> Result<(Option<Vec<u32>>, Stats)
 pub fn see_credulous(af: &Af, pre: &Pre) -> Result<(Vec<Option<usize>>, Vec<Vec<u32>>, u64)> {
     let n = af.n;
     let all: Vec<usize> = (0..n).collect();
-    let mut solver = new_solver(&pre.opts)?;
+    let mut solver = Solver::new();
     let x = |i: usize| Lit::positive(i as u32);
     let mut next_var = n as u32;
     add_admissible(&mut solver, af, pre, &all, |_| true, x, &mut next_var)?;
@@ -377,48 +352,32 @@ pub fn see_credulous(af: &Af, pre: &Pre) -> Result<(Vec<Option<usize>>, Vec<Vec<
     let mut sets: Vec<Vec<u32>> = Vec::new();
     // D: unvisited arguments (G and G⁺ are already decided)
     let mut d: Vec<usize> = (0..n).filter(|&i| !pre.g_in[i] && !pre.g_out[i]).collect();
-    // prefer `true` for unvisited arguments, so each model covers more of D
-    if pre.opts.see_phase {
-        for &i in &d {
-            solver.phase_lit(x(i))?;
-        }
-    }
     let mut calls = 0u64;
     while !d.is_empty() {
         // fresh activation literal for this round's clause ∨_{b∈D} x_b
         let act = Lit::positive(next_var);
         next_var += 1;
-        let mut cl: Clause = [!act].into_iter().collect();
+        let mut cl: Clause = vec![!act];
         for &b in &d {
-            cl.add(x(b));
+            cl.push(x(b));
         }
         solver.add_clause(cl)?;
         calls += 1;
-        let res = solver.solve_assumps(&[act])?;
-        match res {
-            SolverResult::Sat => {}
-            SolverResult::Unsat => break, // all remaining unvisited are rejected
-            SolverResult::Interrupted => anyhow::bail!("solver interrupted"),
+        if !solver.solve(&[act])? {
+            break; // all remaining unvisited are rejected
         }
         // read the model before adding clauses (that resets the solver state)
         let mut s = Vec::new();
         for i in 0..n {
-            if solver.lit_val(x(i))? == TernaryVal::True {
+            if solver.val(x(i)) {
                 s.push(i as u32);
             }
         }
-        solver.add_clause([!act].into_iter().collect())?; // retire the round's clause
+        solver.add_clause(vec![!act])?; // retire the round's clause
         let idx = sets.len();
         for &i in &s {
             if seed_of[i as usize].is_none() && !pre.g_in[i as usize] {
                 seed_of[i as usize] = Some(idx);
-            }
-        }
-        if pre.opts.see_phase {
-            for &b in &d {
-                if seed_of[b].is_some() {
-                    solver.unphase_var(x(b).var())?; // visited: back to default phase
-                }
             }
         }
         sets.push(s);
@@ -493,23 +452,22 @@ fn single_loop(
     let mut next_var = (2 * n) as u32;
 
     let all: Vec<usize> = (0..n).collect();
-    let mut solver = new_solver(&pre.opts)?;
+    let mut solver = Solver::new();
     add_admissible(&mut solver, af, pre, &all, |_| true, x, &mut next_var)?;
-    let mut some_target: Clause = Clause::new();
+    let mut some_target: Clause = Vec::new();
     for a in 0..n {
         if pre.g_out[a] {
-            solver.add_clause([!t(a)].into_iter().collect())?;
+            solver.add_clause(vec![!t(a)])?;
         } else {
-            solver.add_clause([!t(a), x(a)].into_iter().collect())?;
-            some_target.add(t(a));
+            solver.add_clause(vec![!t(a), x(a)])?;
+            some_target.push(t(a));
         }
-        solver.phase_lit(!t(a))?;
     }
     solver.add_clause(some_target)?;
 
     // register a set: output if new and block it for all its members;
     // returns false if `emit` asks to stop
-    let mut register = |e: Vec<u32>, solver: &mut CaDiCaL, total: &mut Stats| -> Result<bool> {
+    let mut register = |e: Vec<u32>, solver: &mut Solver, total: &mut Stats| -> Result<bool> {
         let (id, new) = store.intern(e);
         if !new {
             total.rediscovered += 1;
@@ -521,14 +479,13 @@ fn single_loop(
         }
         let y = Lit::positive(next_var);
         next_var += 1;
-        solver.phase_lit(!y)?;
-        let mut cl: Clause = [!y].into_iter().collect();
+        let mut cl: Clause = vec![!y];
         for &i in e.iter() {
-            cl.add(!x(i as usize));
+            cl.push(!x(i as usize));
         }
         solver.add_clause(cl)?;
         for &c in e.iter() {
-            solver.add_clause([!t(c as usize), y].into_iter().collect())?;
+            solver.add_clause(vec![!t(c as usize), y])?;
         }
         Ok(true)
     };
@@ -551,23 +508,19 @@ fn single_loop(
     loop {
         total.sat_calls += 1;
         let ts = std::time::Instant::now();
-        let res = solver.solve()?;
+        let sat = solver.solve(&[])?;
         total.sat_time += ts.elapsed().as_secs_f64();
-        match res {
-            SolverResult::Sat => {}
-            SolverResult::Unsat => {
-                total.unsat_time += ts.elapsed().as_secs_f64();
-                return Ok(());
-            }
-            SolverResult::Interrupted => anyhow::bail!("solver interrupted"),
+        if !sat {
+            total.unsat_time += ts.elapsed().as_secs_f64();
+            return Ok(());
         }
         let mut s = Vec::new();
         let mut targets = Vec::new();
         for i in 0..n {
-            if solver.lit_val(x(i))? == TernaryVal::True {
+            if solver.val(x(i)) {
                 s.push(i as u32);
             }
-            if solver.lit_val(t(i))? == TernaryVal::True {
+            if solver.val(t(i)) {
                 targets.push(i);
             }
         }

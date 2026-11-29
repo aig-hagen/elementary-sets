@@ -73,10 +73,8 @@ mod tests {
                 see: b & 2 != 0,
                 local_shrink: b & 4 != 0,
                 necessity: b & 8 != 0,
-                see_phase: b & 2 != 0, // only relevant with SEE
                 free_hits: b & 16 != 0,
                 single: b & 32 != 0,
-                cadical_default: b % 5 == 0,
                 ..Options::default()
             })
             .collect()
@@ -145,7 +143,7 @@ mod tests {
         }
     }
 
-    /// DC-EL path: witness with grounded on anc(a) only, lucky on and off.
+    /// DC-EL path: witness with grounded on anc(a) only.
     #[test]
     fn dc_witness_local_grounded() {
         let mut rng = Rng::new(13);
@@ -155,14 +153,11 @@ mod tests {
             for a in 0..n {
                 let el = el_arg(&af, a);
                 let anc = af.ancestors(a);
-                for cadical_default in [false, true] {
-                    let opts = Options { cadical_default, ..Options::default() };
-                    let pre = Pre::new_within(&af, opts, Some(&anc));
-                    let (w, _) = sat::witness(&af, &pre, a).unwrap();
-                    match w {
-                        Some(e) => assert!(el.contains(&e), "af {af:?} a {a} w {e:?}"),
-                        None => assert!(el.is_empty(), "af {af:?} a {a}"),
-                    }
+                let pre = Pre::new_within(&af, Options::default(), Some(&anc));
+                let (w, _) = sat::witness(&af, &pre, a).unwrap();
+                match w {
+                    Some(e) => assert!(el.contains(&e), "af {af:?} a {a} w {e:?}"),
+                    None => assert!(el.is_empty(), "af {af:?} a {a}"),
                 }
             }
         }
@@ -204,8 +199,7 @@ mod tests {
             let n = 1 + round % 12;
             let af = random_af(&mut rng, n, [0.1, 0.2, 0.3][round % 3]);
             for grounded in [false, true] {
-              for see_phase in [false, true] {
-                let pre = Pre::new(&af, Options { grounded, see_phase, ..Options::default() });
+                let pre = Pre::new(&af, Options { grounded, ..Options::default() });
                 let (seed_of, sets, _) = sat::see_credulous(&af, &pre).unwrap();
                 for a in 0..n {
                     let cred = !el_arg(&af, a).is_empty();
@@ -216,7 +210,6 @@ mod tests {
                         assert!(sets[k].contains(&(a as u32)));
                     }
                 }
-              }
             }
         }
     }

@@ -13,14 +13,16 @@
 //! `-fo <format>` is accepted and ignored (only the ICCMA `af` format is read).
 //! Add `--stats` for statistics on stderr. Nothing but the answer goes to stdout.
 //! Ablation flags: `--no-grounded`, `--no-see`, `--no-local-shrink`, `--no-necessity`,
-//! `--no-see-phase`, `--no-free-hits`,
-//! `--no-single-loop`, `--cadical-default`, `--no-attacked-vars`,
-//! DC-EL only: `--no-dc-local-grounded`, `--no-dc-lucky`.
+//! `--no-free-hits`, `--no-single-loop`, `--no-attacked-vars`,
+//! DC-EL only: `--no-dc-local-grounded`.
+//!
+//! The SAT solver is linked through IPASIR (see `build.rs`).
 
 mod af;
 mod analyze;
 #[cfg(test)]
 mod brute;
+mod ipasir;
 mod sat;
 mod stats;
 
@@ -46,7 +48,7 @@ Tasks:
 
 Options:
   --help, -h         Print this help message.
-  --version          Print name, version and authors.
+  --version          Print name, version, authors and the linked SAT solver.
   --problems         Print the supported tasks.
   --stats            Print solver statistics to stderr.
   -fo <format>       Accepted for ICCMA compatibility and ignored.
@@ -55,14 +57,11 @@ Ablation flags (all techniques are on by default):
   --no-grounded           no grounded-extension preprocessing
   --no-single-loop        el(F): one solver per target instead of one for all
   --no-see                per-target: no selective extension enumeration (SEE)
-  --no-see-phase          per-target: no phase hint during SEE
   --no-free-hits          per-target: no reuse of sets across their members
   --no-local-shrink       shrink on the whole AF, not just the current set
   --no-necessity          no skipping of provably necessary arguments
   --no-attacked-vars      no helper variables for attacked arguments
-  --cadical-default       CaDiCaL default options (otherwise lucky=0)
   --no-dc-local-grounded  DC-EL: grounded extension on the whole AF, not anc(arg)
-  --no-dc-lucky           DC-EL: lucky=0 as for the other tasks
 ";
 
 struct Opts {
@@ -92,12 +91,9 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
             "--no-see" => solver.see = false,
             "--no-local-shrink" => solver.local_shrink = false,
             "--no-necessity" => solver.necessity = false,
-            "--no-see-phase" => solver.see_phase = false,
             "--no-free-hits" => solver.free_hits = false,
             "--no-single-loop" => solver.single = false,
-            "--cadical-default" => solver.cadical_default = true,
             "--no-dc-local-grounded" => solver.dc_local_grounded = false,
-            "--no-dc-lucky" => solver.dc_lucky = false,
             "--no-attacked-vars" => solver.attacked_vars = false,
             other => bail!("unknown option '{other}'"),
         }
@@ -108,9 +104,6 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
     }
     if problem.starts_with("DC") && a.is_none() {
         bail!("{problem} needs -a");
-    }
-    if problem == "DC-EL" && solver.dc_lucky {
-        solver.cadical_default = true;
     }
     Ok(Opts { problem, file: f.context("missing -f")?, query: a, stats, see_only, solver })
 }
@@ -235,6 +228,7 @@ fn main() {
     if args.is_empty() || args[0] == "--version" {
         println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
         println!("{}", env!("CARGO_PKG_AUTHORS").replace(':', ", "));
+        println!("SAT solver: {}", ipasir::signature());
         return;
     }
     if args[0] == "--problems" {
