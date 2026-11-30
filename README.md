@@ -83,5 +83,6 @@ The experiments run on the [ICCMA'25](https://argumentationcompetition.org/2025/
 
 - `scripts/collect_ee.py` turns the EE-EL outputs of a benchmark run into one CSV row per instance, and checks every set found. It reads the output layout of our benchmarking tool.
 - `scripts/analyze_exp1.py` computes the summary statistics from that CSV.
+- `scripts/analyze_dc_el.py` computes the runtime table (RT, #TO, PAR-2, #VBS) and the cactus plot for DC-EL vs. mu-toksia from `results/paper/dc-el.csv` (plot needs matplotlib).
 
 created by Lars Bengel and Matthias Thimm

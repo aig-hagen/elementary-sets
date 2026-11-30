@@ -7,3 +7,4 @@ target/
 __pycache__/
 # SAT solver, built by scripts/build_cadical.sh
 cadical/
+.venv/
