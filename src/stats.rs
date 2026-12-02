@@ -65,14 +65,9 @@ impl SizeStats {
 
     /// `key=value` fields for the stats line (empty values when there are no sets).
     pub fn fields(&self) -> String {
-        self.fields_named("size")
-    }
-
-    /// Same as `fields`, with `min_<name>=...` etc.
-    pub fn fields_named(&self, name: &str) -> String {
         let f = |v: Option<String>| v.unwrap_or_default();
         format!(
-            "min_{name}={} max_{name}={} mean_{name}={} median_{name}={} mode_{name}={}",
+            "min_size={} max_size={} mean_size={} median_size={} mode_size={}",
             f(self.min().map(|v| v.to_string())),
             f(self.max().map(|v| v.to_string())),
             f(self.mean().map(|v| format!("{v:.3}"))),

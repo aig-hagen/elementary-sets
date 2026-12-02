@@ -1,6 +1,6 @@
 //! Argumentation frameworks, ICCMA parsing, and the polynomial-time building
-//! blocks used by the solver: ancestors, largest admissible subset, shrinking
-//! and verification of elementary sets.
+//! blocks used by the solver: ancestors, grounded extension, largest
+//! admissible subset and shrinking to an elementary set.
 
 use std::fs;
 use std::path::Path;
@@ -90,16 +90,10 @@ impl Af {
         mask
     }
 
-    /// Grounded extension `G` and the set `G⁺` of arguments it attacks.
-    /// Worklist version, O(|R|).
-    #[allow(dead_code)] // tests; the solver calls grounded_within
-    pub fn grounded(&self) -> (Vec<bool>, Vec<bool>) {
-        self.grounded_within(None)
-    }
-
-    /// `grounded`, restricted to `scope` (a set closed under attackers, e.g.
-    /// `ancestors(a)`): on `scope` the result equals the global one, outside it
-    /// everything is false. Cost O(|R ∩ scope|) plus the size-n allocations.
+    /// Grounded extension `G` and the set `G⁺` of arguments it attacks,
+    /// restricted to `scope` (a set closed under attackers, e.g. `ancestors(a)`;
+    /// `None` = all arguments): on `scope` the result equals the global one,
+    /// outside it everything is false. Cost O(|R ∩ scope|) plus the size-n allocations.
     pub fn grounded_within(&self, scope: Option<&[bool]>) -> (Vec<bool>, Vec<bool>) {
         let inside = |i: usize| scope.is_none_or(|s| s[i]);
         let mut g_in = vec![false; self.n];
@@ -133,78 +127,9 @@ impl Af {
         (g_in, g_out)
     }
 
-    pub fn is_conflict_free(&self, s: &[bool]) -> bool {
-        (0..self.n).all(|i| !s[i] || self.out[i].iter().all(|&j| !s[j as usize]))
-    }
-
-    pub fn is_admissible(&self, s: &[bool]) -> bool {
-        self.is_conflict_free(s)
-            && (0..self.n).all(|i| {
-                !s[i]
-                    || self.inc[i]
-                        .iter()
-                        .all(|&d| self.inc[d as usize].iter().any(|&e| s[e as usize]))
-            })
-    }
-
-    /// Largest admissible subset of a conflict-free set `t`: repeatedly drop
-    /// members that `t` does not defend. Worklist version, O(|R|).
-    pub fn max_admissible(&self, t: &[bool]) -> Vec<bool> {
-        let mut s = t.to_vec();
-        // cnt[d] = number of members of s attacking d
-        let mut cnt = vec![0u32; self.n];
-        for i in 0..self.n {
-            if s[i] {
-                for &d in &self.out[i] {
-                    cnt[d as usize] += 1;
-                }
-            }
-        }
-        let mut work: Vec<usize> = (0..self.n)
-            .filter(|&c| s[c] && self.inc[c].iter().any(|&d| cnt[d as usize] == 0))
-            .collect();
-        while let Some(c) = work.pop() {
-            if !s[c] {
-                continue;
-            }
-            s[c] = false;
-            for &d in &self.out[c] {
-                let d = d as usize;
-                cnt[d] -= 1;
-                if cnt[d] == 0 {
-                    // d is no longer counter-attacked: everything d attacks falls
-                    for &c2 in &self.out[d] {
-                        if s[c2 as usize] {
-                            work.push(c2 as usize);
-                        }
-                    }
-                }
-            }
-        }
-        s
-    }
-
-    /// Shrink an admissible set `s` containing `a` to an elementary set of `a`
-    /// inside `s`. One pass suffices since `max_admissible` is monotone.
-    pub fn shrink(&self, s: &[bool], a: usize) -> Vec<bool> {
-        debug_assert!(s[a] && self.is_admissible(s));
-        let mut cur = s.to_vec();
-        for b in 0..self.n {
-            if b == a || !cur[b] {
-                continue;
-            }
-            let mut t = cur.clone();
-            t[b] = false;
-            let m = self.max_admissible(&t);
-            if m[a] {
-                cur = m;
-            }
-        }
-        cur
-    }
-
-    /// Localized `max_admissible`: `t` is a sorted conflict-free member list.
-    /// Cost O(Σ_{c∈t} deg(c)) instead of O(n + |R|); scratch arrays are reused.
+    /// Largest admissible subset of a conflict-free set `t` (sorted member
+    /// list): repeatedly drop members that `t` does not defend.
+    /// Cost O(Σ_{c∈t} deg(c)); scratch arrays are reused.
     pub fn max_admissible_local(&self, t: &[u32], sc: &mut Scratch) -> Vec<u32> {
         for &c in t {
             sc.in_t[c as usize] = true;
@@ -306,40 +231,14 @@ impl Af {
         sc.nec_marked.clear();
     }
 
-    /// Polynomial check `s ∈ el(a)` for an admissible sorted member list
-    /// `s ∋ a`, with early exit: necessity propagation first (if it marks all
-    /// of `s`, the answer is yes at O(deg) cost), then removal attempts for the
-    /// unmarked members, stopping at the first one that keeps `a`.
-    pub fn is_elementary_local(&self, s: &[u32], a: usize, necessity: bool, sc: &mut Scratch) -> bool {
-        let a32 = a as u32;
-        if necessity {
-            self.mark_necessary(s, a, sc);
-        }
-        let mut ok = true;
-        for (pos, &b) in s.iter().enumerate() {
-            if b == a32 || sc.nec[b as usize] {
-                continue;
-            }
-            let mut t = s.to_vec();
-            t.remove(pos);
-            if self.max_admissible_local(&t, sc).binary_search(&a32).is_ok() {
-                ok = false;
-                break;
-            }
-        }
-        Self::clear_necessary(sc);
-        ok
-    }
-
-    /// Localized shrink on a sorted member list (same result as `shrink`).
-    /// With `necessity`, removal is only tried for arguments not marked by
-    /// `mark_necessary` (re-propagated after every successful removal).
-    pub fn shrink_local(&self, s: &[u32], a: usize, necessity: bool, sc: &mut Scratch) -> Vec<u32> {
+    /// Shrink an admissible sorted member list `s ∋ a` to an elementary set
+    /// of `a` inside `s`. Removal is only tried for arguments not marked by
+    /// `mark_necessary` (re-propagated after every successful removal). One
+    /// pass suffices since the largest admissible subset is monotone.
+    pub fn shrink_local(&self, s: &[u32], a: usize, sc: &mut Scratch) -> Vec<u32> {
         let a32 = a as u32;
         let mut cur = s.to_vec();
-        if necessity {
-            self.mark_necessary(&cur, a, sc);
-        }
+        self.mark_necessary(&cur, a, sc);
         for &b in s {
             if b == a32 || sc.nec[b as usize] {
                 continue;
@@ -350,29 +249,12 @@ impl Af {
             let m = self.max_admissible_local(&t, sc);
             if m.binary_search(&a32).is_ok() {
                 cur = m;
-                if necessity {
-                    Self::clear_necessary(sc);
-                    self.mark_necessary(&cur, a, sc);
-                }
+                Self::clear_necessary(sc);
+                self.mark_necessary(&cur, a, sc);
             }
         }
         Self::clear_necessary(sc);
         cur
-    }
-
-    /// Polynomial-time check `s ∈ el_F(a)`.
-    #[allow(dead_code)]
-    pub fn is_elementary_of(&self, s: &[bool], a: usize) -> bool {
-        s[a]
-            && self.is_admissible(s)
-            && (0..self.n).all(|b| {
-                if b == a || !s[b] {
-                    return true;
-                }
-                let mut t = s.to_vec();
-                t[b] = false;
-                !self.max_admissible(&t)[a]
-            })
     }
 }
 
@@ -401,23 +283,9 @@ pub fn mask_to_vec(m: &[bool]) -> Vec<u32> {
     (0..m.len()).filter(|&i| m[i]).map(|i| i as u32).collect()
 }
 
-#[allow(dead_code)]
-pub fn vec_to_mask(v: &[u32], n: usize) -> Vec<bool> {
-    let mut m = vec![false; n];
-    for &i in v {
-        m[i as usize] = true;
-    }
-    m
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// F1 from the paper: a=0 b=1 c=2 d=3 e=4 f=5
-    pub fn f1() -> Af {
-        Af::new(6, [(1, 0), (2, 1), (3, 1), (2, 4), (4, 2), (3, 5), (5, 3), (5, 5)])
-    }
 
     #[test]
     fn parse() {
@@ -428,13 +296,13 @@ mod tests {
     }
 
     #[test]
-    fn f1_basics() {
-        let af = f1();
-        let acd = vec_to_mask(&[0, 2, 3], 6);
-        assert!(af.is_admissible(&acd));
-        assert!(!af.is_elementary_of(&acd, 0));
-        let e = af.shrink(&acd, 0);
-        assert!(af.is_elementary_of(&e, 0));
-        assert!(af.is_elementary_of(&vec_to_mask(&[3], 6), 3));
+    fn f1_shrink() {
+        // F1 from the paper: a=0 b=1 c=2 d=3 e=4 f=5
+        let af = Af::new(6, [(1, 0), (2, 1), (3, 1), (2, 4), (4, 2), (3, 5), (5, 3), (5, 5)]);
+        let mut sc = Scratch::new(6);
+        // {a, c, d} is admissible but not minimal for a
+        let e = af.shrink_local(&[0, 2, 3], 0, &mut sc);
+        assert!(e == vec![0, 2] || e == vec![0, 3], "{e:?}");
+        assert_eq!(af.shrink_local(&[3], 3, &mut sc), vec![3]);
     }
 }

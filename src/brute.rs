@@ -4,15 +4,18 @@ use std::collections::BTreeSet;
 
 use crate::af::Af;
 
+/// Admissibility of a bitmask, by definition.
+fn is_admissible(af: &Af, m: u32) -> bool {
+    let has = |i: u32| m >> i & 1 == 1;
+    (0..af.n as u32).filter(|&i| has(i)).all(|i| {
+        af.inc[i as usize].iter().all(|&d| !has(d) && af.inc[d as usize].iter().any(|&e| has(e)))
+    })
+}
+
 /// All admissible sets as bitmasks.
 fn admissible_masks(af: &Af) -> Vec<u32> {
     assert!(af.n <= 20);
-    (0u32..(1 << af.n))
-        .filter(|&m| {
-            let s: Vec<bool> = (0..af.n).map(|i| m >> i & 1 == 1).collect();
-            af.is_admissible(&s)
-        })
-        .collect()
+    (0u32..(1 << af.n)).filter(|&m| is_admissible(af, m)).collect()
 }
 
 fn to_vec(m: u32, n: usize) -> Vec<u32> {
@@ -62,27 +65,12 @@ pub fn random_af(rng: &mut Rng, n: usize, p: f64) -> Af {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::af::{vec_to_mask, Scratch};
-    use crate::sat::{self, Options, Pre};
+    use crate::af::Scratch;
+    use crate::sat::{self, Pre};
 
-    /// all 64 combinations of the ablation flags
-    fn all_options() -> Vec<Options> {
-        (0..64)
-            .map(|b: u32| Options {
-                grounded: b & 1 != 0,
-                see: b & 2 != 0,
-                local_shrink: b & 4 != 0,
-                necessity: b & 8 != 0,
-                free_hits: b & 16 != 0,
-                single: b & 32 != 0,
-                ..Options::default()
-            })
-            .collect()
-    }
-
-    fn el_af_sat(af: &Af, opts: Options) -> BTreeSet<Vec<u32>> {
+    fn el_af_sat(af: &Af) -> BTreeSet<Vec<u32>> {
         let mut all = BTreeSet::new();
-        sat::enumerate_af(af, &Pre::new(af, opts), false, |e| {
+        sat::enumerate_af(af, &Pre::new(af), |e| {
             assert!(all.insert(e.to_vec()), "duplicate in el(F)");
             true
         })
@@ -97,9 +85,7 @@ mod tests {
         assert_eq!(el_arg(&af, 0), expect);
         let expect_all: BTreeSet<Vec<u32>> =
             [vec![2], vec![3], vec![4], vec![0, 2], vec![0, 3]].into();
-        for o in all_options() {
-            assert_eq!(el_af_sat(&af, o), expect_all, "{o:?}");
-        }
+        assert_eq!(el_af_sat(&af), expect_all);
     }
 
     #[test]
@@ -107,9 +93,7 @@ mod tests {
         // a=0 b=1 c=2 d=3 e=4
         let af = Af::new(5, [(0, 2), (1, 3), (2, 4), (3, 4)]);
         let expect: BTreeSet<Vec<u32>> = [vec![0], vec![1], vec![0, 1, 4]].into();
-        for o in all_options() {
-            assert_eq!(el_af_sat(&af, o), expect, "{o:?}");
-        }
+        assert_eq!(el_af_sat(&af), expect);
     }
 
     #[test]
@@ -133,7 +117,7 @@ mod tests {
             }
             let attacked: Vec<bool> =
                 (0..n).map(|i| af.inc[i].iter().any(|&d| g[d as usize])).collect();
-            assert_eq!(af.grounded(), (g.clone(), attacked.clone()), "af {af:?}");
+            assert_eq!(af.grounded_within(None), (g.clone(), attacked.clone()), "af {af:?}");
             // restricted to anc(a): equal on anc(a), false outside
             for a in 0..n {
                 let anc = af.ancestors(a);
@@ -145,7 +129,7 @@ mod tests {
 
     /// DC-EL path: witness with grounded on anc(a) only.
     #[test]
-    fn dc_witness_local_grounded() {
+    fn dc_witness() {
         let mut rng = Rng::new(13);
         for round in 0..1000 {
             let n = 1 + round % 12;
@@ -153,7 +137,7 @@ mod tests {
             for a in 0..n {
                 let el = el_arg(&af, a);
                 let anc = af.ancestors(a);
-                let pre = Pre::new_within(&af, Options::default(), Some(&anc));
+                let pre = Pre::new_within(&af, Some(&anc));
                 let (w, _) = sat::witness(&af, &pre, a).unwrap();
                 match w {
                     Some(e) => assert!(el.contains(&e), "af {af:?} a {a} w {e:?}"),
@@ -163,52 +147,23 @@ mod tests {
         }
     }
 
+    /// shrink_local of every admissible set, for every member, gives an
+    /// elementary set of that member inside the set.
     #[test]
-    fn local_shrink_matches_mask_shrink() {
+    fn shrink_is_elementary() {
         let mut rng = Rng::new(11);
         for round in 0..2000 {
             let n = 1 + round % 14;
             let af = random_af(&mut rng, n, [0.1, 0.2, 0.3][round % 3]);
             let mut sc = Scratch::new(n);
-            // every admissible set and every member as target
-            for m in 0u32..(1 << n) {
-                let s: Vec<bool> = (0..n).map(|i| m >> i & 1 == 1).collect();
-                if !af.is_admissible(&s) {
-                    continue;
-                }
-                let sv = crate::af::mask_to_vec(&s);
+            let el: Vec<BTreeSet<Vec<u32>>> = (0..n).map(|a| el_arg(&af, a)).collect();
+            for m in admissible_masks(&af) {
+                let sv = to_vec(m, n);
                 assert_eq!(af.max_admissible_local(&sv, &mut sc), sv);
                 for &a in &sv {
-                    let a = a as usize;
-                    let want = crate::af::mask_to_vec(&af.shrink(&s, a));
-                    for nec in [false, true] {
-                        assert_eq!(af.shrink_local(&sv, a, nec, &mut sc), want, "af {af:?} s {sv:?} a {a} nec {nec}");
-                    }
-                    for nec in [false, true] {
-                        assert_eq!(af.is_elementary_local(&sv, a, nec, &mut sc), af.is_elementary_of(&s, a));
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn see_finds_credulous() {
-        let mut rng = Rng::new(5);
-        for round in 0..1000 {
-            let n = 1 + round % 12;
-            let af = random_af(&mut rng, n, [0.1, 0.2, 0.3][round % 3]);
-            for grounded in [false, true] {
-                let pre = Pre::new(&af, Options { grounded, ..Options::default() });
-                let (seed_of, sets, _) = sat::see_credulous(&af, &pre).unwrap();
-                for a in 0..n {
-                    let cred = !el_arg(&af, a).is_empty();
-                    let found = pre.g_in[a] || seed_of[a].is_some();
-                    assert_eq!(found, cred, "af {af:?} a {a}");
-                    if let Some(k) = seed_of[a] {
-                        assert!(af.is_admissible(&vec_to_mask(&sets[k], n)));
-                        assert!(sets[k].contains(&(a as u32)));
-                    }
+                    let e = af.shrink_local(&sv, a as usize, &mut sc);
+                    assert!(e.iter().all(|i| sv.contains(i)), "af {af:?} s {sv:?} a {a}");
+                    assert!(el[a as usize].contains(&e), "af {af:?} s {sv:?} a {a} e {e:?}");
                 }
             }
         }
@@ -219,10 +174,7 @@ mod tests {
         let mut rng = Rng::new(7);
         for round in 0..1000 {
             let af = random_af(&mut rng, 1 + round % 10, [0.15, 0.3][round % 2]);
-            let expect = el_af(&af);
-            for o in all_options() {
-                assert_eq!(el_af_sat(&af, o), expect, "{o:?} af {af:?}");
-            }
+            assert_eq!(el_af_sat(&af), el_af(&af), "af {af:?}");
         }
     }
 
@@ -233,20 +185,17 @@ mod tests {
             let n = 1 + round % 11;
             let p = [0.1, 0.2, 0.3, 0.5][round % 4];
             let af = random_af(&mut rng, n, p);
-            for o in all_options() {
-                let pre = Pre::new(&af, o);
-                let mut sc = Scratch::new(n);
-                for a in 0..n {
-                    let expect = el_arg(&af, a);
-                    let mut got = BTreeSet::new();
-                    sat::enumerate_arg(&af, &pre, a, None, &[], &mut sc, |e| {
-                        assert!(af.is_elementary_of(&vec_to_mask(&e, n), a));
-                        assert!(got.insert(e), "duplicate set");
-                        true
-                    })
-                    .unwrap();
-                    assert_eq!(got, expect, "{o:?} round {round}, arg {a}, af {af:?}");
-                }
+            let pre = Pre::new(&af);
+            let mut sc = Scratch::new(n);
+            for a in 0..n {
+                let expect = el_arg(&af, a);
+                let mut got = BTreeSet::new();
+                sat::enumerate_arg(&af, &pre, a, &mut sc, |e| {
+                    assert!(got.insert(e), "duplicate set");
+                    true
+                })
+                .unwrap();
+                assert_eq!(got, expect, "round {round}, arg {a}, af {af:?}");
             }
         }
     }

@@ -4,9 +4,9 @@
 
 **elementary-sets** computes the *elementary sets* of an abstract argumentation framework: the ⊆-minimal admissible sets that contain a given argument. It decides whether an argument has an elementary set (and returns one as a witness), and enumerates or counts the elementary sets of a single argument or of the whole framework.
 
-The solver is built on an incremental SAT encoding of admissibility. It talks to the SAT solver only through the standard [IPASIR](https://github.com/biotomas/ipasir) interface. We use [CaDiCaL](https://github.com/arminbiere/cadical) 3.1.0, but any solver with an IPASIR library can be linked in. Each model is shrunk to a minimal set in polynomial time, and found sets are blocked for all their members at once.
-
 This repository accompanies the paper *Minimal Sufficient Explanations as Elementary Sets in Abstract Argumentation Frameworks*.
+
+The solver is built on an incremental SAT encoding of admissibility. It talks to the SAT solver only through the standard [IPASIR](https://github.com/biotomas/ipasir) interface. We use [CaDiCaL](https://github.com/arminbiere/cadical) 3.1.0, but any solver with an IPASIR library can be linked in.
 
 ## Build process
 
@@ -53,36 +53,5 @@ Example usage: to enumerate all elementary sets of an AF, use
 ```
 
 Sets are printed as soon as they are found, so a run that is stopped early still leaves the sets found so far.
-
-### Techniques and ablation flags
-
-All techniques are on by default. Each flag switches one off.
-
-| flag | technique |
-|---|---|
-| `--no-grounded` | Grounded extension: arguments attacked by it are fixed to false, and its members seed the search. |
-| `--no-single-loop` | One solver for all targets when enumerating the whole AF. Selector variables let the solver pick the target, and each set is blocked for all its members at once. Without it: SEE (see below), then one solver per credulously accepted argument. |
-| `--no-see` | Per-target mode only: SEE (selective extension enumeration, Bengel et al., IJAR 2025), so one final UNSAT call rejects all remaining arguments. |
-| `--no-free-hits` | Per-target mode only: a set found for one argument is checked for its other members and blocked there up front. |
-| `--no-local-shrink` | Shrinking works only on the members of the current set, not on the whole AF. |
-| `--no-necessity` | Skip removal attempts for arguments that are provably necessary. |
-| `--no-attacked-vars` | No helper variables for "is attacked" in the defence clauses of the admissibility encoding. |
-| `--no-dc-local-grounded` | DC-EL only: compute the grounded extension on the whole AF instead of only on the ancestors of the query argument. |
-
-## Tests
-
-```
-cargo test --release
-```
-
-The tests compare the solver against a brute-force implementation on random AFs.
-
-## Reproducing the experiments
-
-The experiments run on the [ICCMA'25](https://argumentationcompetition.org/2025/) benchmark set. The resulting data is in [`results/paper/`](results/paper/).
-
-- `scripts/collect_ee.py` turns the EE-EL outputs of a benchmark run into one CSV row per instance, and checks every set found. It reads the output layout of our benchmarking tool.
-- `scripts/analyze_exp1.py` computes the summary statistics from that CSV.
-- `scripts/analyze_dc_el.py` computes the runtime table (RT, #TO, PAR-2, #VBS) and the cactus plot for DC-EL vs. mu-toksia from `results/paper/dc-el.csv` (plot needs matplotlib).
 
 created by Lars Bengel and Matthias Thimm

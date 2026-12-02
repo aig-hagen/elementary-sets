@@ -7,20 +7,13 @@
 //!   elementary-sets -p EE-EL -f F.af [-a q]  → one "w ..." line per elementary set
 //!                                              (of q with -a, of F otherwise)
 //!   elementary-sets -p CE-EL -f F.af [-a q]  → number of elementary sets
-//!   elementary-sets --analyze OUT -f F.af [--complete [--elaf]] → stats line for the EE-EL output OUT
-//!                                              (el(F), possibly partial; see analyze.rs)
 //!
 //! `-fo <format>` is accepted and ignored (only the ICCMA `af` format is read).
 //! Add `--stats` for statistics on stderr. Nothing but the answer goes to stdout.
-//! Ablation flags: `--no-grounded`, `--no-see`, `--no-local-shrink`, `--no-necessity`,
-//! `--no-free-hits`, `--no-single-loop`, `--no-attacked-vars`,
-//! DC-EL only: `--no-dc-local-grounded`.
 //!
 //! The SAT solver is linked through IPASIR (see `build.rs`).
 
 mod af;
-mod analyze;
-mod elaf;
 #[cfg(test)]
 mod brute;
 mod ipasir;
@@ -53,16 +46,6 @@ Options:
   --problems         Print the supported tasks.
   --stats            Print solver statistics to stderr.
   -fo <format>       Accepted for ICCMA compatibility and ignored.
-
-Ablation flags (all techniques are on by default):
-  --no-grounded           no grounded-extension preprocessing
-  --no-single-loop        el(F): one solver per target instead of one for all
-  --no-see                per-target: no selective extension enumeration (SEE)
-  --no-free-hits          per-target: no reuse of sets across their members
-  --no-local-shrink       shrink on the whole AF, not just the current set
-  --no-necessity          no skipping of provably necessary arguments
-  --no-attacked-vars      no helper variables for attacked arguments
-  --no-dc-local-grounded  DC-EL: grounded extension on the whole AF, not anc(arg)
 ";
 
 struct Opts {
@@ -70,13 +53,10 @@ struct Opts {
     file: String,
     query: Option<usize>, // 1-based as given
     stats: bool,
-    see_only: bool,
-    solver: sat::Options,
 }
 
 fn parse_opts(args: &[String]) -> Result<Opts> {
-    let (mut p, mut f, mut a, mut stats, mut see_only) = (None, None, None, false, false);
-    let mut solver = sat::Options::default();
+    let (mut p, mut f, mut a, mut stats) = (None, None, None, false);
     let mut it = args.iter();
     while let Some(s) = it.next() {
         match s.as_str() {
@@ -87,15 +67,6 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
             }
             "-a" => a = Some(it.next().context("-a needs a value")?.trim().parse::<usize>()?),
             "--stats" => stats = true,
-            "--see-only" => see_only = true, // dev: stop el(F) after the SEE pass
-            "--no-grounded" => solver.grounded = false,
-            "--no-see" => solver.see = false,
-            "--no-local-shrink" => solver.local_shrink = false,
-            "--no-necessity" => solver.necessity = false,
-            "--no-free-hits" => solver.free_hits = false,
-            "--no-single-loop" => solver.single = false,
-            "--no-dc-local-grounded" => solver.dc_local_grounded = false,
-            "--no-attacked-vars" => solver.attacked_vars = false,
             other => bail!("unknown option '{other}'"),
         }
     }
@@ -106,7 +77,7 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
     if problem.starts_with("DC") && a.is_none() {
         bail!("{problem} needs -a");
     }
-    Ok(Opts { problem, file: f.context("missing -f")?, query: a, stats, see_only, solver })
+    Ok(Opts { problem, file: f.context("missing -f")?, query: a, stats })
 }
 
 fn write_set(w: &mut impl Write, e: &[u32]) -> std::io::Result<()> {
@@ -128,10 +99,8 @@ fn run(o: Opts) -> Result<()> {
     };
     let pre = match q {
         // DC-EL only looks at anc(q), which is closed under attackers
-        Some(a) if o.problem == "DC-EL" && o.solver.dc_local_grounded => {
-            sat::Pre::new_within(&af, o.solver, Some(&af.ancestors(a)))
-        }
-        _ => sat::Pre::new(&af, o.solver),
+        Some(a) if o.problem == "DC-EL" => sat::Pre::new_within(&af, Some(&af.ancestors(a))),
+        _ => sat::Pre::new(&af),
     };
     let stdout = std::io::stdout();
     let mut w = BufWriter::new(stdout.lock());
@@ -163,9 +132,9 @@ fn run(o: Opts) -> Result<()> {
         }
         (_, Some(a)) => {
             let mut sc = af::Scratch::new(af.n);
-            sat::enumerate_arg(&af, &pre, a, None, &[], &mut sc, |e| on_set(&e, &mut w))?
+            sat::enumerate_arg(&af, &pre, a, &mut sc, |e| on_set(&e, &mut w))?
         }
-        (_, None) => sat::enumerate_af(&af, &pre, o.see_only, |e| on_set(e, &mut w))?,
+        (_, None) => sat::enumerate_af(&af, &pre, |e| on_set(e, &mut w))?,
     };
     io_err?;
     if o.problem == "CE-EL" {
@@ -178,7 +147,7 @@ fn run(o: Opts) -> Result<()> {
         let gp = pre.g_out.iter().filter(|&&b| b).count();
         eprintln!(
             "n={} m={} grounded={} grounded_attacked={} anc={} count={} {} \
-             sat_calls={} see_calls={} see_time={:.3}s credulous={} rediscovered={} free_hits={} sat_time={:.3}s unsat_time={:.3}s shrink_time={:.3}s free_time={:.3}s grounded_hits={} parse={:.3}s total={:.3}s",
+             sat_calls={} rediscovered={} sat_time={:.3}s unsat_time={:.3}s shrink_time={:.3}s grounded_hits={} parse={:.3}s total={:.3}s",
             af.n,
             af.num_attacks(),
             g,
@@ -187,68 +156,14 @@ fn run(o: Opts) -> Result<()> {
             sizes.count(),
             sizes.fields(),
             st.sat_calls,
-            st.see_calls,
-            st.see_time,
-            st.credulous.map(|c| c.to_string()).unwrap_or_default(),
             st.rediscovered,
-            st.free_hits,
             st.sat_time,
             st.unsat_time,
             st.shrink_time,
-            st.free_time,
             st.grounded_hits,
             t_parse,
             t0.elapsed().as_secs_f64()
         );
-    }
-    Ok(())
-}
-
-/// `--analyze OUT -f F.af [--complete] [--dump FILE]`: one stats line on
-/// stdout for an EE-EL output. `--complete`: OUT is all of el(F) (the run
-/// finished). `--dump`: also write two lines to FILE, |el(a)| per argument and
-/// the number of owners (members it is elementary for) per set, in input order.
-/// `--elaf` (needs `--complete`): append `elaf_*` stats of the elementary AF
-/// (see elaf.rs); with `--dump`, a third line holds each set's degree in F^el.
-fn run_analyze(args: &[String]) -> Result<()> {
-    let usage = "usage: --analyze <ee-el-output> -f <af-file> [--complete [--elaf]] [--dump FILE]";
-    let [out, flag, f, rest @ ..] = args else { bail!(usage) };
-    if flag != "-f" {
-        bail!(usage);
-    }
-    let (mut complete, mut dump, mut el) = (false, None, false);
-    let mut it = rest.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--complete" => complete = true,
-            "--elaf" => el = true,
-            "--dump" => dump = Some(it.next().context(usage)?),
-            _ => bail!(usage),
-        }
-    }
-    let af = Af::from_file(Path::new(f))?;
-    let text = std::fs::read_to_string(out).with_context(|| format!("reading {out}"))?;
-    let (sets, truncated) = analyze::parse_sets(&text, af.n)?;
-    if el && !complete {
-        bail!("--elaf needs --complete");
-    }
-    let an = analyze::analyze(&af, &sets, truncated, complete)?;
-    let g = if el { Some(elaf::elaf(&af, &sets)?) } else { None };
-    match &g {
-        Some(g) => println!("{} {}", an.line(af.n), g.fields()),
-        None => println!("{}", an.line(af.n)),
-    }
-    if let Some(d) = dump {
-        let join = |v: &mut dyn Iterator<Item = String>| v.collect::<Vec<_>>().join(" ");
-        let mut text = format!(
-            "{}\n{}\n",
-            join(&mut an.per_arg.iter().map(|x| x.to_string())),
-            join(&mut an.owners.iter().map(|x| x.to_string()))
-        );
-        if let Some(g) = &g {
-            text += &format!("{}\n", join(&mut g.deg.iter().map(|x| x.to_string())));
-        }
-        std::fs::write(d, text).with_context(|| format!("writing {d}"))?;
     }
     Ok(())
 }
@@ -267,13 +182,6 @@ fn main() {
     }
     if args[0] == "--problems" {
         println!("[{}]", PROBLEMS.join(","));
-        return;
-    }
-    if args[0] == "--analyze" {
-        if let Err(e) = run_analyze(&args[1..]) {
-            eprintln!("error: {e:#}");
-            std::process::exit(1);
-        }
         return;
     }
     if let Err(e) = parse_opts(&args).and_then(run) {
