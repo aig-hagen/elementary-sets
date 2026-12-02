@@ -5,6 +5,8 @@ instances/
 # build output
 target/
 __pycache__/
+# local analysis scripts (not published)
+scripts/analysis/
 # SAT solver, built by scripts/build_cadical.sh
 cadical/
 .venv/
