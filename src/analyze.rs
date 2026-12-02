@@ -24,6 +24,8 @@ pub struct Analysis {
     pub sizes: SizeStats,
     /// per_arg[a] = |el(a)| (among the sets given)
     pub per_arg: Vec<u64>,
+    /// owners[k] = number of members b with set k in el(b) (input order)
+    pub owners: Vec<u32>,
     /// a trailing line without '\n' was ignored (output cut by a kill)
     pub truncated_line: bool,
 }
@@ -68,8 +70,8 @@ pub fn analyze(af: &Af, sets: &[Vec<u32>], truncated_line: bool, complete: bool)
         }
         sizes.add(e.len());
     }
-    let per_arg = if complete { per_arg_complete(af.n, sets)? } else { per_arg_local(af, sets)? };
-    Ok(Analysis { sizes, per_arg, truncated_line })
+    let (per_arg, owners) = if complete { per_arg_complete(af.n, sets)? } else { per_arg_local(af, sets)? };
+    Ok(Analysis { sizes, per_arg, owners, truncated_line })
 }
 
 /// |el(a)| from a complete el(F): owners(E) = E \ ⋃{E' ∈ sets : E' ⊊ E}.
@@ -78,7 +80,7 @@ pub fn analyze(af: &Af, sets: &[Vec<u32>], truncated_line: bool, complete: bool)
 /// renumbered densely and every set becomes a bitset of W = ⌈|⋃ sets| / 64⌉
 /// words, stored contiguously in size order, so one pair test is W and-nots
 /// over a stream. The sets E are split over threads.
-fn per_arg_complete(n: usize, sets: &[Vec<u32>]) -> Result<Vec<u64>> {
+fn per_arg_complete(n: usize, sets: &[Vec<u32>]) -> Result<(Vec<u64>, Vec<u32>)> {
     // by size, so the strictly smaller sets of E are a prefix
     let mut order: Vec<usize> = (0..sets.len()).collect();
     order.sort_unstable_by(|&i, &j| sets[i].len().cmp(&sets[j].len()).then_with(|| sets[i].cmp(&sets[j])));
@@ -118,8 +120,9 @@ fn per_arg_complete(n: usize, sets: &[Vec<u32>]) -> Result<Vec<u64>> {
 
     let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).min(order.len().max(1));
     let (bits, smaller, order, arg_of) = (&bits, &smaller, &order, &arg_of);
-    let work = move |t: usize| -> Result<Vec<u64>> {
+    let work = move |t: usize| -> Result<(Vec<u64>, Vec<(usize, u32)>)> {
         let mut per_arg = vec![0u64; n];
+        let mut own_of = Vec::new();
         let mut covered = vec![0u64; w];
         // interleaved positions: the cost grows with the position
         for pos in (t..order.len()).step_by(threads) {
@@ -144,25 +147,32 @@ fn per_arg_complete(n: usize, sets: &[Vec<u32>]) -> Result<Vec<u64>> {
             if owners == 0 {
                 bail!("set #{} is not elementary for any member", order[pos] + 1);
             }
+            own_of.push((order[pos], owners));
         }
-        Ok(per_arg)
+        Ok((per_arg, own_of))
     };
-    let parts: Vec<Result<Vec<u64>>> = std::thread::scope(|s| {
+    let parts: Vec<Result<(Vec<u64>, Vec<(usize, u32)>)>> = std::thread::scope(|s| {
         let hs: Vec<_> = (0..threads).map(|t| s.spawn(move || work(t))).collect();
         hs.into_iter().map(|h| h.join().expect("analyze thread panicked")).collect()
     });
     let mut per_arg = vec![0u64; n];
+    let mut owners = vec![0u32; sets.len()];
     for p in parts {
-        for (acc, c) in per_arg.iter_mut().zip(p?) {
+        let (pa, own_of) = p?;
+        for (acc, c) in per_arg.iter_mut().zip(pa) {
             *acc += c;
         }
+        for (k, o) in own_of {
+            owners[k] = o;
+        }
     }
-    Ok(per_arg)
+    Ok((per_arg, owners))
 }
 
 /// |el(a)| from a possibly partial el(F): `is_elementary_local` per member.
-fn per_arg_local(af: &Af, sets: &[Vec<u32>]) -> Result<Vec<u64>> {
+fn per_arg_local(af: &Af, sets: &[Vec<u32>]) -> Result<(Vec<u64>, Vec<u32>)> {
     let mut per_arg = vec![0u64; af.n];
+    let mut all_owners = Vec::with_capacity(sets.len());
     let mut sc = Scratch::new(af.n);
     for (k, e) in sets.iter().enumerate() {
         let mut owners = 0;
@@ -175,8 +185,9 @@ fn per_arg_local(af: &Af, sets: &[Vec<u32>]) -> Result<Vec<u64>> {
         if owners == 0 {
             bail!("set #{} is not elementary for any member", k + 1);
         }
+        all_owners.push(owners);
     }
-    Ok(per_arg)
+    Ok((per_arg, all_owners))
 }
 
 /// Admissibility of a member list in O(Σ deg), with a reusable n-sized mask.

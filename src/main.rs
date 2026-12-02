@@ -7,7 +7,7 @@
 //!   elementary-sets -p EE-EL -f F.af [-a q]  → one "w ..." line per elementary set
 //!                                              (of q with -a, of F otherwise)
 //!   elementary-sets -p CE-EL -f F.af [-a q]  → number of elementary sets
-//!   elementary-sets --analyze OUT -f F.af [--complete] → stats line for the EE-EL output OUT
+//!   elementary-sets --analyze OUT -f F.af [--complete [--elaf]] → stats line for the EE-EL output OUT
 //!                                              (el(F), possibly partial; see analyze.rs)
 //!
 //! `-fo <format>` is accepted and ignored (only the ICCMA `af` format is read).
@@ -20,6 +20,7 @@
 
 mod af;
 mod analyze;
+mod elaf;
 #[cfg(test)]
 mod brute;
 mod ipasir;
@@ -203,19 +204,52 @@ fn run(o: Opts) -> Result<()> {
     Ok(())
 }
 
-/// `--analyze OUT -f F.af [--complete]`: one stats line on stdout for an
-/// EE-EL output. `--complete`: OUT is all of el(F) (the run finished).
+/// `--analyze OUT -f F.af [--complete] [--dump FILE]`: one stats line on
+/// stdout for an EE-EL output. `--complete`: OUT is all of el(F) (the run
+/// finished). `--dump`: also write two lines to FILE, |el(a)| per argument and
+/// the number of owners (members it is elementary for) per set, in input order.
+/// `--elaf` (needs `--complete`): append `elaf_*` stats of the elementary AF
+/// (see elaf.rs); with `--dump`, a third line holds each set's degree in F^el.
 fn run_analyze(args: &[String]) -> Result<()> {
-    let (out, f, complete) = match args {
-        [out, flag, f] if flag == "-f" => (out, f, false),
-        [out, flag, f, c] if flag == "-f" && c == "--complete" => (out, f, true),
-        _ => bail!("usage: --analyze <ee-el-output> -f <af-file> [--complete]"),
-    };
+    let usage = "usage: --analyze <ee-el-output> -f <af-file> [--complete [--elaf]] [--dump FILE]";
+    let [out, flag, f, rest @ ..] = args else { bail!(usage) };
+    if flag != "-f" {
+        bail!(usage);
+    }
+    let (mut complete, mut dump, mut el) = (false, None, false);
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--complete" => complete = true,
+            "--elaf" => el = true,
+            "--dump" => dump = Some(it.next().context(usage)?),
+            _ => bail!(usage),
+        }
+    }
     let af = Af::from_file(Path::new(f))?;
     let text = std::fs::read_to_string(out).with_context(|| format!("reading {out}"))?;
     let (sets, truncated) = analyze::parse_sets(&text, af.n)?;
+    if el && !complete {
+        bail!("--elaf needs --complete");
+    }
     let an = analyze::analyze(&af, &sets, truncated, complete)?;
-    println!("{}", an.line(af.n));
+    let g = if el { Some(elaf::elaf(&af, &sets)?) } else { None };
+    match &g {
+        Some(g) => println!("{} {}", an.line(af.n), g.fields()),
+        None => println!("{}", an.line(af.n)),
+    }
+    if let Some(d) = dump {
+        let join = |v: &mut dyn Iterator<Item = String>| v.collect::<Vec<_>>().join(" ");
+        let mut text = format!(
+            "{}\n{}\n",
+            join(&mut an.per_arg.iter().map(|x| x.to_string())),
+            join(&mut an.owners.iter().map(|x| x.to_string()))
+        );
+        if let Some(g) = &g {
+            text += &format!("{}\n", join(&mut g.deg.iter().map(|x| x.to_string())));
+        }
+        std::fs::write(d, text).with_context(|| format!("writing {d}"))?;
+    }
     Ok(())
 }
 
