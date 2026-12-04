@@ -13,6 +13,8 @@
 //!   elementary-sets -p DS-PR -f F.af -el F.el -a q
 //!                                            → YES | NO + "w <admissible set attacking el(q)>"
 //!                                              (both from the compiled el(F) of F)
+//!   `-el DIR` reads DIR/<file name of F>.el, so a benchmark harness can pass
+//!   one fixed directory for all instances.
 //!
 //! `-fo <format>` is accepted and ignored (only the ICCMA `af` format is read).
 //! Add `--stats` for statistics on stderr. Nothing but the answer goes to stdout.
@@ -28,7 +30,7 @@ mod sat;
 mod stats;
 
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
@@ -53,7 +55,8 @@ Tasks on a compiled el(F) (-el <compiled>, the CP-EL output for <file>):
                      containing it contains arg)
 
   <file>      AF in ICCMA'23 format (p af n); arguments are numbered 1..n
-  <compiled>  CP-EL output for <file>; rejected if incomplete or for another n
+  <compiled>  CP-EL output for <file>; rejected if incomplete or for another n.
+              A directory DIR stands for DIR/<file name of <file>>.el.
 
 Options:
   --help, -h         Print this help message.
@@ -128,7 +131,7 @@ fn query_index(a: Option<usize>, n: usize) -> Result<Option<usize>> {
 fn run(o: Opts) -> Result<()> {
     let t0 = Instant::now();
     if let Some(el) = &o.compiled {
-        return run_compiled(&o, Path::new(el), t0);
+        return run_compiled(&o, &compiled_path(Path::new(el), Path::new(&o.file))?, t0);
     }
     let af = Af::from_file(Path::new(&o.file))?;
     let t_parse = t0.elapsed().as_secs_f64();
@@ -211,6 +214,18 @@ fn run(o: Opts) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The compiled file for `-el`: the path itself, or `<dir>/<file name of F>.el`
+/// if it is a directory.
+fn compiled_path(el: &Path, file: &Path) -> Result<PathBuf> {
+    if !el.is_dir() {
+        return Ok(el.to_path_buf());
+    }
+    let name = file.file_name().with_context(|| format!("-f {} has no file name", file.display()))?;
+    let mut name = name.to_os_string();
+    name.push(".el");
+    Ok(el.join(name))
 }
 
 /// Tasks on a compiled el(F).
