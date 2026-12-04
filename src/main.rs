@@ -7,6 +7,12 @@
 //!   elementary-sets -p EE-EL -f F.af [-a q]  → one "w ..." line per elementary set
 //!                                              (of q with -a, of F otherwise)
 //!   elementary-sets -p CE-EL -f F.af [-a q]  → number of elementary sets
+//!   elementary-sets -p CP-EL -f F.af         → compiled el(F) (see compile.rs)
+//!   elementary-sets -p DC-CO -f F.af -el F.el -a q
+//!                                            → YES + "w <set of el(F) containing q>" | NO
+//!   elementary-sets -p DS-PR -f F.af -el F.el -a q
+//!                                            → YES | NO + "w <admissible set attacking el(q)>"
+//!                                              (both from the compiled el(F) of F)
 //!
 //! `-fo <format>` is accepted and ignored (only the ICCMA `af` format is read).
 //! Add `--stats` for statistics on stderr. Nothing but the answer goes to stdout.
@@ -16,6 +22,7 @@
 mod af;
 #[cfg(test)]
 mod brute;
+mod compile;
 mod ipasir;
 mod sat;
 mod stats;
@@ -28,17 +35,25 @@ use anyhow::{bail, Context, Result};
 
 use af::Af;
 
-const PROBLEMS: &[&str] = &["DC-EL", "EE-EL", "CE-EL"];
+const PROBLEMS: &[&str] = &["DC-EL", "EE-EL", "CE-EL", "CP-EL", "DC-CO", "DS-PR"];
 
 const HELP: &str = "\
-Usage: elementary-sets -p <task> -f <file> [-a <argument>] [options]
+Usage: elementary-sets -p <task> -f <file> [-el <compiled>] [-a <argument>] [options]
 
 Tasks:
   DC-EL  -a <arg>    YES and a witness line \"w <elementary set of arg>\", or NO
   EE-EL  [-a <arg>]  one \"w ...\" line per elementary set (of arg, or of the whole AF)
   CE-EL  [-a <arg>]  number of elementary sets (of arg, or of the whole AF)
+  CP-EL              compile: el(F) in the compiled format (for -el)
 
-  <file>  AF in ICCMA'23 format (p af n); arguments are numbered 1..n
+Tasks on a compiled el(F) (-el <compiled>, the CP-EL output for <file>):
+  DC-CO  -a <arg>    YES and a witness line \"w <set of el(F) containing arg>\", or NO
+  DS-PR  -a <arg>    YES, or NO and a witness line \"w <admissible set that attacks
+                     every elementary set of arg>\" (no preferred extension
+                     containing it contains arg)
+
+  <file>      AF in ICCMA'23 format (p af n); arguments are numbered 1..n
+  <compiled>  CP-EL output for <file>; rejected if incomplete or for another n
 
 Options:
   --help, -h         Print this help message.
@@ -52,11 +67,15 @@ struct Opts {
     problem: String,
     file: String,
     query: Option<usize>, // 1-based as given
+    compiled: Option<String>,
     stats: bool,
 }
 
+/// Tasks answered from a compiled el(F).
+const COMPILED: &[&str] = &["DC-CO", "DS-PR"];
+
 fn parse_opts(args: &[String]) -> Result<Opts> {
-    let (mut p, mut f, mut a, mut stats) = (None, None, None, false);
+    let (mut p, mut f, mut a, mut el, mut stats) = (None, None, None, None, false);
     let mut it = args.iter();
     while let Some(s) = it.next() {
         match s.as_str() {
@@ -66,6 +85,7 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
                 it.next().context("-fo needs a value")?;
             }
             "-a" => a = Some(it.next().context("-a needs a value")?.trim().parse::<usize>()?),
+            "-el" => el = Some(it.next().context("-el needs a value")?.clone()),
             "--stats" => stats = true,
             other => bail!("unknown option '{other}'"),
         }
@@ -74,10 +94,18 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
     if !PROBLEMS.contains(&problem.as_str()) {
         bail!("unsupported problem '{problem}'");
     }
-    if problem.starts_with("DC") && a.is_none() {
+    if (problem.starts_with("DC") || problem.starts_with("DS")) && a.is_none() {
         bail!("{problem} needs -a");
     }
-    Ok(Opts { problem, file: f.context("missing -f")?, query: a, stats })
+    if problem == "CP-EL" && a.is_some() {
+        bail!("{problem} takes no -a");
+    }
+    match (COMPILED.contains(&problem.as_str()), el.is_some()) {
+        (true, false) => bail!("{problem} needs -el <compiled file>"),
+        (false, true) => bail!("{problem} takes no -el"),
+        _ => {}
+    }
+    Ok(Opts { problem, file: f.context("missing -f")?, query: a, compiled: el, stats })
 }
 
 fn write_set(w: &mut impl Write, e: &[u32]) -> std::io::Result<()> {
@@ -88,15 +116,32 @@ fn write_set(w: &mut impl Write, e: &[u32]) -> std::io::Result<()> {
     writeln!(w)
 }
 
+/// The 0-based query argument, checked against `n`.
+fn query_index(a: Option<usize>, n: usize) -> Result<Option<usize>> {
+    match a {
+        Some(a) if a == 0 || a > n => bail!("argument {a} out of range 1..={n}"),
+        Some(a) => Ok(Some(a - 1)),
+        None => Ok(None),
+    }
+}
+
 fn run(o: Opts) -> Result<()> {
     let t0 = Instant::now();
+    if let Some(el) = &o.compiled {
+        return run_compiled(&o, Path::new(el), t0);
+    }
     let af = Af::from_file(Path::new(&o.file))?;
     let t_parse = t0.elapsed().as_secs_f64();
-    let q = match o.query {
-        Some(a) if a == 0 || a > af.n => bail!("argument {a} out of range 1..={}", af.n),
-        Some(a) => Some(a - 1),
-        None => None,
-    };
+    let q = query_index(o.query, af.n)?;
+    if o.problem == "CP-EL" {
+        // stdout gets the compiled file and nothing else
+        let st = compile::compile(&af, std::io::stdout().lock())?;
+        if o.stats {
+            let (n, m, total) = (af.n, af.num_attacks(), t0.elapsed().as_secs_f64());
+            eprintln!("n={n} m={m} {} parse={t_parse:.3}s total={total:.3}s", st.line());
+        }
+        return Ok(());
+    }
     let pre = match q {
         // DC-EL only looks at anc(q), which is closed under attackers
         Some(a) if o.problem == "DC-EL" => sat::Pre::new_within(&af, Some(&af.ancestors(a))),
@@ -163,6 +208,59 @@ fn run(o: Opts) -> Result<()> {
             st.grounded_hits,
             t_parse,
             t0.elapsed().as_secs_f64()
+        );
+    }
+    Ok(())
+}
+
+/// Tasks on a compiled el(F).
+fn run_compiled(o: &Opts, el: &Path, t0: Instant) -> Result<()> {
+    let reading = || format!("reading {}", el.display());
+    let mut w = BufWriter::new(std::io::stdout().lock());
+    if o.problem == "DC-CO" {
+        // needs only the number of arguments of F
+        let n = Af::read_n(Path::new(&o.file))?;
+        let t_parse = t0.elapsed().as_secs_f64();
+        let a = query_index(o.query, n)?.context("missing -a")?;
+        let (wit, read) = compile::dc_co(compile::open(el)?, n, a).with_context(reading)?;
+        match &wit {
+            Some(e) => {
+                writeln!(w, "YES")?;
+                write_set(&mut w, e)?;
+            }
+            None => writeln!(w, "NO")?,
+        }
+        w.flush()?;
+        if o.stats {
+            let total = t0.elapsed().as_secs_f64();
+            eprintln!("n={n} sets_read={read} parse={t_parse:.3}s total={total:.3}s");
+        }
+        return Ok(());
+    }
+    // DS-PR
+    let af = Af::from_file(Path::new(&o.file))?;
+    let t_parse = t0.elapsed().as_secs_f64();
+    let a = query_index(o.query, af.n)?.context("missing -a")?;
+    let (e, st) = compile::ds_pr(compile::open(el)?, &af, a).with_context(reading)?;
+    match &e {
+        None => writeln!(w, "YES")?,
+        Some(e) => {
+            writeln!(w, "NO")?;
+            write_set(&mut w, e)?;
+        }
+    }
+    w.flush()?;
+    if o.stats {
+        let total = t0.elapsed().as_secs_f64();
+        eprintln!(
+            "n={} m={} anc={} sets_read={} sets_used={} sat_calls={} sat_time={:.3}s parse={t_parse:.3}s total={total:.3}s",
+            af.n,
+            af.num_attacks(),
+            st.sat.anc_size,
+            st.read,
+            st.used,
+            st.sat.sat_calls,
+            st.sat.sat_time
         );
     }
     Ok(())

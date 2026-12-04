@@ -208,6 +208,77 @@ pub fn enumerate_arg(
     Ok(stats)
 }
 
+/// Skeptical acceptance of `a` wrt. preferred semantics from elementary sets.
+///
+/// `a` is not skeptically accepted iff some admissible `E` attacks every
+/// `S ∈ el_F(a)` (`E` extends to a preferred extension, which then contains no
+/// `S ∈ el_F(a)` and hence not `a`; conversely a preferred `P ∌ a` conflicts
+/// with, and so attacks, every `S ∈ el_F(a)`). One SAT call on
+/// `Ψ_ad ∧ ¬x_a ∧ ⋀_S ∨_{b ∈ S⁻} x_b` over `anc` = anc(a).
+///
+/// `sets` must contain el_F(a) and lie in `anc`; supersets of members of
+/// el_F(a) only add implied clauses. `pre` must be valid on `anc`. Returns
+/// `None` if `a` is skeptically accepted, else such an `E` (within `anc`).
+pub fn skept_pr(af: &Af, pre: &Pre, a: usize, anc: &[bool], sets: &[Vec<u32>]) -> Result<(Option<Vec<u32>>, Stats)> {
+    let mut stats = Stats::default();
+    stats.anc_size = anc.iter().filter(|&&b| b).count();
+    if sets.is_empty() {
+        // not credulously accepted: E = ∅
+        return Ok((Some(Vec::new()), stats));
+    }
+
+    // attack clauses over arguments of F: S⁻ without arguments attacked by G
+    let mut clauses: Vec<Vec<u32>> = Vec::with_capacity(sets.len());
+    let mut mark = vec![false; af.n];
+    for s in sets {
+        let mut cl = Vec::new();
+        for &c in s {
+            for &b in &af.inc[c as usize] {
+                if !mark[b as usize] && !pre.g_out[b as usize] {
+                    mark[b as usize] = true;
+                    cl.push(b);
+                }
+            }
+        }
+        for &b in &cl {
+            mark[b as usize] = false;
+        }
+        if cl.is_empty() {
+            // S cannot be attacked by an admissible set: a is in every preferred extension
+            return Ok((None, stats));
+        }
+        clauses.push(cl);
+    }
+
+    let mut var_of = vec![u32::MAX; af.n];
+    let mut args = Vec::with_capacity(stats.anc_size);
+    for i in 0..af.n {
+        if anc[i] {
+            var_of[i] = args.len() as u32;
+            args.push(i);
+        }
+    }
+    let x = |i: usize| Lit::positive(var_of[i]);
+    let mut solver = Solver::new();
+    let mut next_var = args.len() as u32;
+    add_admissible(&mut solver, af, pre, &args, |j| anc[j], x, &mut next_var)?;
+    solver.add_clause(vec![!x(a)])?;
+    for cl in &clauses {
+        solver.add_clause(cl.iter().map(|&b| x(b as usize)).collect())?;
+    }
+
+    stats.sat_calls = 1;
+    let ts = std::time::Instant::now();
+    let sat = solver.solve(&[])?;
+    stats.sat_time = ts.elapsed().as_secs_f64();
+    if !sat {
+        stats.unsat_time = stats.sat_time;
+        return Ok((None, stats));
+    }
+    let e = args.iter().filter(|&&i| solver.val(x(i))).map(|&i| i as u32).collect();
+    Ok((Some(e), stats))
+}
+
 /// One elementary set of `a`, if `a` is credulously accepted.
 pub fn witness(af: &Af, pre: &Pre, a: usize) -> Result<(Option<Vec<u32>>, Stats)> {
     let mut w = None;

@@ -13,7 +13,7 @@ fn is_admissible(af: &Af, m: u32) -> bool {
 }
 
 /// All admissible sets as bitmasks.
-fn admissible_masks(af: &Af) -> Vec<u32> {
+pub fn admissible_masks(af: &Af) -> Vec<u32> {
     assert!(af.n <= 20);
     (0u32..(1 << af.n)).filter(|&m| is_admissible(af, m)).collect()
 }
@@ -34,6 +34,13 @@ pub fn el_arg(af: &Af, a: usize) -> BTreeSet<Vec<u32>> {
 
 pub fn el_af(af: &Af) -> BTreeSet<Vec<u32>> {
     (0..af.n).flat_map(|a| el_arg(af, a)).collect()
+}
+
+/// Skeptical acceptance wrt. preferred semantics: `a` is in every ⊆-maximal
+/// admissible set.
+pub fn skept_pr(af: &Af, a: usize) -> bool {
+    let ad = admissible_masks(af);
+    ad.iter().filter(|&&m| !ad.iter().any(|&m2| m2 != m && m2 & m == m)).all(|&m| m >> a & 1 == 1)
 }
 
 /// Tiny xorshift PRNG so tests need no extra dependency.

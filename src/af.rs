@@ -3,6 +3,7 @@
 //! admissible subset and shrinking to an elementary set.
 
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
@@ -63,6 +64,25 @@ impl Af {
             attacks.push(((a - 1) as u32, (b - 1) as u32));
         }
         Ok(Af::new(n.context("missing 'p af' header")?, attacks))
+    }
+
+    /// The number of arguments from the `p af <n>` header of an ICCMA file,
+    /// without reading the attacks.
+    pub fn read_n(path: &Path) -> Result<usize> {
+        let file = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+        for line in BufReader::new(file).lines() {
+            let line = line?;
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut it = line.split_whitespace();
+            if it.next() != Some("p") || it.next() != Some("af") {
+                break;
+            }
+            return Ok(it.next().context("missing n")?.parse()?);
+        }
+        bail!("{}: expected 'p af <n>' header", path.display())
     }
 
     pub fn from_file(path: &Path) -> Result<Self> {
@@ -293,6 +313,18 @@ mod tests {
         assert_eq!(af.n, 3);
         assert_eq!(af.out[0], vec![1]);
         assert_eq!(af.inc[2], vec![1, 2]);
+    }
+
+    #[test]
+    fn read_n() {
+        let dir = std::env::temp_dir().join(format!("elementary-sets-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (good, bad) = (dir.join("good.af"), dir.join("bad.af"));
+        fs::write(&good, "# c\n\np af 7\n1 2\n").unwrap();
+        fs::write(&bad, "1 2\np af 7\n").unwrap();
+        assert_eq!(Af::read_n(&good).unwrap(), 7);
+        assert!(Af::read_n(&bad).is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
