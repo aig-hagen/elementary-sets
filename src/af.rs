@@ -147,6 +147,96 @@ impl Af {
         (g_in, g_out)
     }
 
+    /// `NC` on `scope` (a set closed under attackers, listed in `args`): the
+    /// least set containing every self-attacker, and `b` whenever some
+    /// attacker `d` of `b` has all its attackers in `NC`. No admissible set
+    /// contains a member (it would have to attack `d`), and `NC ⊇ G⁺`.
+    /// Cost O(|R ∩ scope|) plus the size-n allocations.
+    pub fn not_contained(&self, args: &[usize], scope: &[bool]) -> Vec<bool> {
+        let mut nc = vec![false; self.n];
+        // live[d] = number of attackers of d not (yet) in NC
+        let mut live = vec![0usize; self.n];
+        let mut fire = Vec::new(); // d with d⁻ ⊆ NC: all targets of d join NC
+        let mut add = Vec::new(); // pending members of NC
+        for &d in args {
+            live[d] = self.inc[d].len();
+            if live[d] == 0 {
+                fire.push(d);
+            }
+            if self.inc[d].binary_search(&(d as u32)).is_ok() {
+                add.push(d);
+            }
+        }
+        loop {
+            if let Some(b) = add.pop() {
+                if nc[b] {
+                    continue;
+                }
+                nc[b] = true;
+                for &d in &self.out[b] {
+                    let d = d as usize;
+                    if scope[d] {
+                        live[d] -= 1;
+                        if live[d] == 0 {
+                            fire.push(d);
+                        }
+                    }
+                }
+            } else if let Some(d) = fire.pop() {
+                add.extend(
+                    self.out[d]
+                        .iter()
+                        .map(|&b| b as usize)
+                        .filter(|&b| scope[b] && !nc[b]),
+                );
+            } else {
+                return nc;
+            }
+        }
+    }
+
+    /// `cl(E)` on `scope` (closed under attackers, listed in `args`) for an
+    /// admissible `e ⊆ scope`: the least fixpoint of the characteristic
+    /// function above `e`, i.e. the least complete extension containing `e`.
+    /// Returns the member mask and the mask of arguments it attacks.
+    /// Cost O(|R ∩ scope|) plus the size-n allocations.
+    pub fn closure(&self, e: &[u32], args: &[usize], scope: &[bool]) -> (Vec<bool>, Vec<bool>) {
+        let mut in_t = vec![false; self.n];
+        let mut attacked = vec![false; self.n];
+        // und[c] = number of attackers of c not (yet) attacked by the set
+        let mut und = vec![0usize; self.n];
+        let mut work: Vec<usize> = e.iter().map(|&i| i as usize).collect();
+        for &c in args {
+            und[c] = self.inc[c].len();
+            if und[c] == 0 {
+                work.push(c);
+            }
+        }
+        while let Some(x) = work.pop() {
+            if in_t[x] {
+                continue;
+            }
+            in_t[x] = true;
+            for &d in &self.out[x] {
+                let d = d as usize;
+                if !scope[d] || attacked[d] {
+                    continue;
+                }
+                attacked[d] = true;
+                for &c in &self.out[d] {
+                    let c = c as usize;
+                    if scope[c] {
+                        und[c] -= 1;
+                        if und[c] == 0 {
+                            work.push(c);
+                        }
+                    }
+                }
+            }
+        }
+        (in_t, attacked)
+    }
+
     /// Largest admissible subset of a conflict-free set `t` (sorted member
     /// list): repeatedly drop members that `t` does not defend.
     /// Cost O(Σ_{c∈t} deg(c)); scratch arrays are reused.

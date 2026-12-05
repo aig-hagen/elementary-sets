@@ -10,9 +10,10 @@
 //!   elementary-sets -p CP-EL -f F.af         → compiled el(F) (see compile.rs)
 //!   elementary-sets -p DC-CO -f F.af -el F.el -a q
 //!                                            → YES + "w <set of el(F) containing q>" | NO
-//!   elementary-sets -p DS-PR -f F.af -el F.el -a q
+//!   elementary-sets -p DS-PR -f F.af [-el F.el] -a q
 //!                                            → YES | NO + "w <admissible set attacking el(q)>"
-//!                                              (both from the compiled el(F) of F)
+//!                                              (from the compiled el(F) of F with -el,
+//!                                              else directly, see dspr.rs)
 //!   `-el DIR` reads DIR/<file name of F>.el, so a benchmark harness can pass
 //!   one fixed directory for all instances.
 //!
@@ -25,6 +26,7 @@ mod af;
 #[cfg(test)]
 mod brute;
 mod compile;
+mod dspr;
 mod ipasir;
 mod sat;
 mod stats;
@@ -48,11 +50,12 @@ Tasks:
   CE-EL  [-a <arg>]  number of elementary sets (of arg, or of the whole AF)
   CP-EL              compile: el(F) in the compiled format (for -el)
 
-Tasks on a compiled el(F) (-el <compiled>, the CP-EL output for <file>):
-  DC-CO  -a <arg>    YES and a witness line \"w <set of el(F) containing arg>\", or NO
   DS-PR  -a <arg>    YES, or NO and a witness line \"w <admissible set that attacks
                      every elementary set of arg>\" (no preferred extension
-                     containing it contains arg)
+                     containing it contains arg); with -el from the compiled el(F)
+
+Tasks on a compiled el(F) (-el <compiled>, the CP-EL output for <file>):
+  DC-CO  -a <arg>    YES and a witness line \"w <set of el(F) containing arg>\", or NO
 
   <file>      AF in ICCMA'23 format (p af n); arguments are numbered 1..n
   <compiled>  CP-EL output for <file>; rejected if incomplete or for another n.
@@ -74,8 +77,9 @@ struct Opts {
     stats: bool,
 }
 
-/// Tasks answered from a compiled el(F).
-const COMPILED: &[&str] = &["DC-CO", "DS-PR"];
+/// Tasks answered from a compiled el(F), and those that may be.
+const COMPILED: &[&str] = &["DC-CO"];
+const MAY_COMPILED: &[&str] = &["DS-PR"];
 
 fn parse_opts(args: &[String]) -> Result<Opts> {
     let (mut p, mut f, mut a, mut el, mut stats) = (None, None, None, None, false);
@@ -103,10 +107,12 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
     if problem == "CP-EL" && a.is_some() {
         bail!("{problem} takes no -a");
     }
-    match (COMPILED.contains(&problem.as_str()), el.is_some()) {
-        (true, false) => bail!("{problem} needs -el <compiled file>"),
-        (false, true) => bail!("{problem} takes no -el"),
-        _ => {}
+    let p = problem.as_str();
+    if COMPILED.contains(&p) && el.is_none() {
+        bail!("{problem} needs -el <compiled file>");
+    }
+    if !COMPILED.contains(&p) && !MAY_COMPILED.contains(&p) && el.is_some() {
+        bail!("{problem} takes no -el");
     }
     Ok(Opts { problem, file: f.context("missing -f")?, query: a, compiled: el, stats })
 }
@@ -136,6 +142,9 @@ fn run(o: Opts) -> Result<()> {
     let af = Af::from_file(Path::new(&o.file))?;
     let t_parse = t0.elapsed().as_secs_f64();
     let q = query_index(o.query, af.n)?;
+    if o.problem == "DS-PR" {
+        return run_ds_pr(&af, q.context("missing -a")?, o.stats, t_parse, t0);
+    }
     if o.problem == "CP-EL" {
         // stdout gets the compiled file and nothing else
         let st = compile::compile(&af, std::io::stdout().lock())?;
@@ -212,6 +221,77 @@ fn run(o: Opts) -> Result<()> {
             t_parse,
             t0.elapsed().as_secs_f64()
         );
+    }
+    Ok(())
+}
+
+/// DS-PR without a compiled el(F).
+fn run_ds_pr(af: &Af, a: usize, stats: bool, t_parse: f64, t0: Instant) -> Result<()> {
+    let (e, st) = dspr::skept_pr_direct(af, a)?;
+    let mut w = BufWriter::new(std::io::stdout().lock());
+    match &e {
+        None => writeln!(w, "YES")?,
+        Some(e) => {
+            writeln!(w, "NO")?;
+            write_set(&mut w, e)?;
+        }
+    }
+    w.flush()?;
+    if stats {
+        let s = &st.sat;
+        let secs = |t: f64| format!("{t:.3}s");
+        let mut kv: Vec<(String, String)> = [
+            ("n", af.n.to_string()),
+            ("m", af.num_attacks().to_string()),
+            ("anc", s.anc_size.to_string()),
+            ("decided", st.decided.name().to_string()),
+            ("g_attacked", st.g_attacked.to_string()),
+            ("nc_extra", st.nc_extra.to_string()),
+            ("att_a_units", st.att_a_units.to_string()),
+            ("refinements", st.refinements.to_string()),
+            ("catt_lits", st.catt_lits.to_string()),
+            ("catt_drop_g", st.catt_drop_g.to_string()),
+            ("catt_drop_nc", st.catt_drop_nc.to_string()),
+            ("cand_size", st.cand_size.to_string()),
+            ("closures", st.closures.to_string()),
+            ("closure_grew", st.closure_grew.to_string()),
+            ("closure_added", st.closure_added.to_string()),
+            ("closure_skips", st.closure_skips.to_string()),
+            ("line3_assumps", st.line3_assumps.to_string()),
+            ("model_size", st.model_size.to_string()),
+            ("core_size", st.core_size.to_string()),
+            ("el_size", st.el_size.to_string()),
+            ("core_noop", st.core_noop.to_string()),
+            ("shrink_noop", st.shrink_noop.to_string()),
+            ("sat_calls", s.sat_calls.to_string()),
+        ]
+        .map(|(k, v)| (k.to_string(), v))
+        .to_vec();
+        // per call kind: calls, of which UNSAT, time, of which UNSAT
+        for (name, c) in [
+            ("att_a", &st.att_a),
+            ("line3", &st.line3),
+            ("line8", &st.line8),
+        ] {
+            kv.push((format!("{name}_calls"), c.calls.to_string()));
+            kv.push((format!("{name}_unsat"), c.unsat.to_string()));
+            kv.push((format!("{name}_time"), secs(c.time)));
+            kv.push((format!("{name}_unsat_time"), secs(c.unsat_time)));
+        }
+        kv.extend(
+            [
+                ("sat_time", secs(s.sat_time)),
+                ("unsat_time", secs(s.unsat_time)),
+                ("prep_time", secs(st.prep_time)),
+                ("core_time", secs(st.core_time)),
+                ("shrink_time", secs(s.shrink_time)),
+                ("parse", secs(t_parse)),
+                ("total", secs(t0.elapsed().as_secs_f64())),
+            ]
+            .map(|(k, v)| (k.to_string(), v)),
+        );
+        let line: Vec<String> = kv.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        eprintln!("{}", line.join(" "));
     }
     Ok(())
 }

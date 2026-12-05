@@ -65,7 +65,7 @@ pub struct Stats {
 /// Besnard & Doutre). The helper is used only where it saves literals: `k`
 /// defence clauses against `d` with `l` defenders cost `k(1 + l)` literals
 /// directly and `(1 + l) + 2k` with the helper.
-fn add_admissible(
+pub(crate) fn add_admissible(
     solver: &mut Solver,
     af: &Af,
     pre: &Pre,
